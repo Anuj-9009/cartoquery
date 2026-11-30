@@ -1,0 +1,25 @@
+services:
+  cartoquery:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - OLLAMA_URL=${OLLAMA_URL:-}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3:4b}
+    depends_on:
+      - redis
+      - postgres
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: cartoquery
+      POSTGRES_PASSWORD: cartoquery_dev
+      POSTGRES_DB: cartoquery_atlas
+    ports:
+      - "5432:5432"

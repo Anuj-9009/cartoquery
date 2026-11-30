@@ -1,0 +1,35 @@
+name: CartoQuery CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt
+      - name: Run pytest & AI eval suite
+        run: pytest -v backend/tests/test_cartoquery.py
+      - name: Run load benchmark
+        run: python bench/load_test.py
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install and build UI
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
