@@ -105,6 +105,13 @@ def min_distance_to_reference_m(pt_lat: float, pt_lon: float, ref_features: List
                 if d < best_dist:
                     best_dist = d
                     best_name = name
+        elif gtype == "MultiLineString":
+            for part in geom["coordinates"]:
+                for i in range(len(part) - 1):
+                    d = point_to_segment_distance_m(pt_lat, pt_lon, part[i][1], part[i][0], part[i + 1][1], part[i + 1][0])
+                    if d < best_dist:
+                        best_dist = d
+                        best_name = name
     return best_dist, best_name
 
 
@@ -124,14 +131,25 @@ def compute_buffers(
         if gtype == "Point":
             lon, lat = geom["coordinates"]
             ring = geodesic_circle_coords(lat, lon, radius_m)
+            poly_geom = {"type": "Polygon", "coordinates": [ring]}
+            area_est = round(math.pi * (radius_m / 1000.0) ** 2, 2)
         elif gtype == "LineString":
             ring = buffer_linestring_coords(geom["coordinates"], radius_m)
+            poly_geom = {"type": "Polygon", "coordinates": [ring]}
+            area_est = round((radius_m * 2 / 1000.0) * max(1.0, len(geom["coordinates"]) * 0.4), 2)
+        elif gtype == "MultiLineString":
+            rings = [[buffer_linestring_coords(part, radius_m)] for part in geom["coordinates"] if len(part) >= 2]
+            if not rings:
+                continue
+            poly_geom = {"type": "MultiPolygon", "coordinates": rings}
+            total_pts = sum(len(part) for part in geom["coordinates"])
+            area_est = round((radius_m * 2 / 1000.0) * max(1.0, total_pts * 0.4), 2)
         else:
             continue
         buffers.append(
             {
                 "type": "Feature",
-                "geometry": {"type": "Polygon", "coordinates": [ring]},
+                "geometry": poly_geom,
                 "properties": {
                     "id": f"{layer_id}-{idx + 1}",
                     "name": f"{name} ({radius_m}m buffer)",
@@ -140,9 +158,7 @@ def compute_buffers(
                     "color": color,
                     "radius_m": radius_m,
                     "source_feature": name,
-                    "area_sq_km": round(math.pi * (radius_m / 1000.0) ** 2, 2)
-                    if gtype == "Point"
-                    else round((radius_m * 2 / 1000.0) * max(1.0, len(geom["coordinates"]) * 0.65), 2),
+                    "area_sq_km": area_est,
                 },
             }
         )

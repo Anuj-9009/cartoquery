@@ -95,7 +95,7 @@ def test_prompt_injection_detection_blocks_llm_call():
     async def _run():
         with patch.dict(os.environ, {"OLLAMA_URL": "http://127.0.0.1:11434"}):
             with patch("httpx.AsyncClient.post") as mock_post:
-                plan = await plan_spatial_query(malicious)
+                plan, _ = await plan_spatial_query(malicious)
                 mock_post.assert_not_called()
                 assert plan.prompt_injection_detected is True
                 assert plan.provider_used == "deterministic-planner"
@@ -172,3 +172,212 @@ def test_http_429_rate_limit_response():
         rate_limiter.capacity = orig_cap
         rate_limiter.refill_per_sec = orig_refill
         rate_limiter._buckets.clear()
+
+
+def test_api_export_qgis_zip_and_xml_contract():
+    import io
+    import json
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    query_cache.clear()
+    rate_limiter._buckets.clear()
+    client = TestClient(app)
+
+    resp = client.post(
+        "/api/export/qgis",
+        json={"prompt": "Map rivers 1.5 km buffer and hospitals in Bhubaneswar"},
+    )
+    assert resp.status_code == 200
+    assert "application/zip" in resp.headers.get("content-type", "")
+
+    with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
+        names = zf.namelist()
+        assert "cartoquery_bhubaneswar.qgs" in names
+        assert "README_QGIS.txt" in names
+        geojson_files = [n for n in names if n.startswith("layers/") and n.endswith(".geojson")]
+        assert len(geojson_files) >= 3
+
+        qgs_text = zf.read("cartoquery_bhubaneswar.qgs").decode("utf-8")
+        assert "<qgis" in qgs_text
+        assert "OpenStreetMap" in qgs_text
+        assert "<renderer-v2" in qgs_text
+        assert "<Layouts>" in qgs_text
+        root = ET.fromstring(qgs_text)
+        assert root.tag == "qgis"
+
+        for gf in geojson_files:
+            fc = json.loads(zf.read(gf).decode("utf-8"))
+            assert fc["type"] == "FeatureCollection"
+            assert len(fc["features"]) > 0
+
+
+def test_qgis_plugin_files_compile():
+    import py_compile
+
+    base = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "qgis_plugin", "cartoquery_qgis")
+    )
+    for fname in ("metadata.txt", "__init__.py", "plugin.py"):
+        fpath = os.path.join(base, fname)
+        assert os.path.isfile(fpath), f"Missing plugin file: {fpath}"
+    py_compile.compile(os.path.join(base, "__init__.py"), doraise=True)
+    py_compile.compile(os.path.join(base, "plugin.py"), doraise=True)
+
+
+def test_osm_rivers_resolution_and_dissolved_buffers():
+    from app.atlas_data import _OSM_RIVERS
+    from app.qgis_engine import get_engine_info
+
+    bbsr_rivers = _OSM_RIVERS["bhubaneswar"]
+    kuakhai = bbsr_rivers[0]
+    assert len(kuakhai.get("coords", [])) >= 15
+
+    query_cache.clear()
+    rate_limiter._buckets.clear()
+    client = TestClient(app)
+
+    r = client.post(
+        "/api/query",
+        json={
+            "prompt": "Map rivers 1.5 km buffer and hospitals in Bhubaneswar",
+            "dissolve_buffers": True,
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    buf_feats = [f for f in body["geojson"]["features"] if f["properties"]["layer_id"] == "rivers_buffer"]
+    assert len(buf_feats) >= 1
+    assert body["analytics"]["buffer_area_sq_km"] > 0
+    eng = get_engine_info()
+    if eng["available"]:
+        assert "QGIS" in body["trace"]["spatial_engine"]
+        assert len(buf_feats) == 1
+        assert buf_feats[0]["geometry"]["type"] in ("Polygon", "MultiPolygon")
+
+
+def test_embedded_qgis_native_png_render():
+    from app.qgis_engine import get_engine_info
+
+    if not get_engine_info()["available"]:
+        pytest.skip("Embedded QGIS not installed in this environment")
+
+    query_cache.clear()
+    rate_limiter._buckets.clear()
+    client = TestClient(app)
+
+    resp = client.post(
+        "/api/render/qgis-png",
+        json={
+            "prompt": "Map rivers 1 km buffer and hospitals in Bhubaneswar",
+            "dissolve_buffers": True,
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers.get("content-type") == "image/png"
+    assert resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+    assert len(resp.content) > 10_000
+
+
+def test_utm_epsg_global_hemispheres():
+    from app.geocoder import compute_utm_epsg
+
+    assert compute_utm_epsg(20.2961, 85.8245) == "EPSG:32645"   # Bhubaneswar (North)
+    assert compute_utm_epsg(38.7223, -9.1393) == "EPSG:32629"   # Lisbon (North West)
+    assert compute_utm_epsg(-33.8688, 151.2093) == "EPSG:32756"  # Sydney (South East)
+    assert compute_utm_epsg(40.7128, -74.0060) == "EPSG:32618"  # New York (North West)
+
+
+def test_qgis_processing_voronoi_hex_and_hub_lines():
+    query_cache.clear()
+    rate_limiter._buckets.clear()
+    client = TestClient(app)
+
+    with patch.dict(os.environ, {"CARTOQUERY_DISABLE_GEMINI": "1"}):
+        r = client.post(
+            "/api/query",
+            json={
+                "prompt": "Compute Voronoi catchments, hexbin density, and nearest hub lines for hospitals and transit in Noida",
+                "dissolve_buffers": True,
+            },
+        )
+    assert r.status_code == 200
+    body = r.json()
+    layer_ids = {l["id"] for l in body["layers"]}
+    assert "hex_grid" in layer_ids
+    from app.qgis_engine import get_engine_info
+
+    if get_engine_info()["available"]:
+        assert "voronoi_catchments" in layer_ids
+        assert "hub_lines" in layer_ids
+
+
+def test_upload_geojson_endpoint():
+    rate_limiter._buckets.clear()
+    client = TestClient(app)
+
+    sample_fc = {
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [-9.142, 38.722]}, "properties": {"name": "Site A"}},
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [-9.131, 38.716]}, "properties": {"name": "Site B"}},
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [-9.150, 38.730]}, "properties": {"name": "Site C"}},
+        ],
+    }
+    resp = client.post(
+        "/api/upload-geojson",
+        json={"name": "Lisbon Sites", "geojson": sample_fc, "operation": "buffer", "radius_m": 800},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["plan"]["utm_epsg"] == "EPSG:32629"
+    assert data["analytics"]["buffer_area_sq_km"] > 0
+
+
+def test_gemini_live_global_planning():
+    if not os.getenv("GEMINI_API_KEY"):
+        pytest.skip("GEMINI_API_KEY not configured")
+    import asyncio
+
+    async def _run():
+        plan, _ = await plan_spatial_query(
+            "Compute Voronoi service catchments for hospitals in Lisbon, Portugal",
+            allow_llm=True,
+        )
+        assert plan.provider_used.startswith("gemini:")
+        assert plan.is_global is True
+        assert plan.utm_epsg == "EPSG:32629"
+        assert "hospitals" in plan.layers_requested
+        assert any(op.op.value == "voronoi" for op in plan.operations)
+
+    asyncio.run(_run())
+
+
+def test_terrain_flood_dem_modeling():
+    from app.qgis_engine import get_engine_info
+
+    if not get_engine_info()["available"]:
+        pytest.skip("Embedded QGIS not installed in this environment")
+
+    query_cache.clear()
+    rate_limiter._buckets.clear()
+    client = TestClient(app)
+
+    with patch.dict(os.environ, {"CARTOQUERY_DISABLE_GEMINI": "1"}):
+        resp = client.post(
+            "/api/query",
+            json={
+                "prompt": "Model 3m elevation terrain flood around rivers in Bhubaneswar and check hospital flood depth",
+                "flood_rise_override_m": 3.0,
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    layer_ids = {l["id"] for l in body["layers"]}
+    assert "terrain_flood" in layer_ids
+    tf = body["analytics"].get("terrain_flood")
+    assert tf is not None
+    assert tf["flooded_area_sq_km"] > 0
+    assert tf["dem_max_m"] > tf["dem_min_m"]
+    hosp_feats = [f for f in body["geojson"]["features"] if f["properties"].get("layer_id") == "hospitals"]
+    assert any("ground_elevation_m" in f["properties"] for f in hosp_feats)

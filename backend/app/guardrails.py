@@ -52,9 +52,16 @@ class SpatialQueryCache:
         self._store: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
     @staticmethod
-    def make_key(prompt: str, radius_override: Optional[int], live_osm: bool) -> str:
+    def make_key(
+        prompt: str,
+        radius_override: Optional[int],
+        live_osm: bool,
+        dissolve_buffers: bool = True,
+        clip_to_boundary: bool = False,
+        flood_rise_override_m: Optional[float] = None,
+    ) -> str:
         norm = re.sub(r"\s+", " ", prompt.strip().lower())
-        return f"{norm}|r={radius_override}|osm={int(live_osm)}"
+        return f"{norm}|r={radius_override}|osm={int(live_osm)}|dis={int(dissolve_buffers)}|clip={int(clip_to_boundary)}|fr={flood_rise_override_m}"
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         item = self._store.get(key)

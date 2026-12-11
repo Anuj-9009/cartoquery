@@ -1,0 +1,15 @@
+[general]
+name=CartoQuery AI Spatial Agent
+qgisMinimumVersion=3.28
+qgisMaximumVersion=4.99
+supportsQt6=True
+description=Compile natural-language geospatial prompts into styled QGIS layers, geodesic buffers, proximity attributes, and A4 print layouts.
+version=1.0.0
+author=CartoQuery
+email=dev@cartoquery.local
+category=Web
+tags=ai,natural language,spatial analysis,geojson,cartography,buffer,proximity
+homepage=https://github.com/cartoquery/cartoquery
+repository=https://github.com/cartoquery/cartoquery
+experimental=False
+deprecated=False

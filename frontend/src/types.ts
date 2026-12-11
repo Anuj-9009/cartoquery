@@ -8,6 +8,10 @@ export interface SpatialOperation {
 
 export interface SpatialPlan {
   city: string;
+  place_name?: string;
+  region?: string;
+  utm_epsg?: string;
+  is_global?: boolean;
   bbox: [number, number, number, number];
   center: [number, number];
   zoom: number;
@@ -38,12 +42,13 @@ export interface ExecutionTrace {
   total_ms: number;
   cache_hit: boolean;
   live_osm_used: boolean;
+  spatial_engine?: string;
 }
 
 export interface GeoFeature {
   type: "Feature";
   geometry: {
-    type: "Point" | "LineString" | "Polygon";
+    type: "Point" | "LineString" | "MultiLineString" | "Polygon" | "MultiPolygon";
     coordinates: any;
   };
   properties: Record<string, any>;
@@ -74,8 +79,17 @@ export interface SpatialQueryResponse {
   analytics: {
     city: string;
     region: string;
+    utm_epsg?: string;
     operations_executed: number;
     proximity: ProximityAnalytics | null;
+    terrain_flood?: {
+      flooded_area_sq_km: number;
+      flood_rise_m: number;
+      dem_min_m: number;
+      dem_max_m: number;
+      facilities_at_risk: number;
+      facilities_evaluated: number;
+    } | null;
     buffer_radius_m: number | null;
     buffer_area_sq_km: number;
     total_features: number;
@@ -109,4 +123,17 @@ export interface EvalSummary {
   mean_warm_ms: number;
   cache_speedup_x: number;
   cases: EvalCaseResult[];
+}
+
+export interface SystemMetrics {
+  total_queries: number;
+  cache_hits: number;
+  cache_misses: number;
+  cache_hit_rate: number;
+  rate_limited_requests: number;
+  injections_blocked: number;
+  avg_total_ms: number;
+  p95_total_ms: number;
+  supported_cities: string[];
+  supported_layers: string[];
 }

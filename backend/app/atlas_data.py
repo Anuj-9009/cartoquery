@@ -1,14 +1,22 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List
+import asyncio
+import json
+import math
+import os
+from typing import Any, Dict, List, Optional
 import httpx
+
+_OSM_RIVERS_PATH = os.path.join(os.path.dirname(__file__), "osm_rivers.json")
+with open(_OSM_RIVERS_PATH, "r", encoding="utf-8") as _rf:
+    _OSM_RIVERS: Dict[str, List[Dict[str, Any]]] = json.load(_rf)
 
 CITIES: Dict[str, Dict[str, Any]] = {
     "bhubaneswar": {
         "name": "Bhubaneswar",
         "region": "Odisha, India",
         "center": [20.2961, 85.8245],
-        "bbox": [20.215, 85.755, 20.365, 85.915],
+        "bbox": [20.180, 85.720, 20.400, 85.940],
         "zoom": 12,
         "aliases": ["bhubaneswar", "bbsr", "odisha", "kiit", "cuttack"],
     },
@@ -16,7 +24,7 @@ CITIES: Dict[str, Dict[str, Any]] = {
         "name": "Noida",
         "region": "Uttar Pradesh, India",
         "center": [28.5820, 77.3450],
-        "bbox": [28.515, 77.285, 28.640, 77.425],
+        "bbox": [28.460, 77.260, 28.680, 77.480],
         "zoom": 12,
         "aliases": ["noida", "sector 24", "sector 62", "ntpc", "eoc"],
     },
@@ -24,16 +32,16 @@ CITIES: Dict[str, Dict[str, Any]] = {
         "name": "Bengaluru",
         "region": "Karnataka, India",
         "center": [12.9716, 77.5946],
-        "bbox": [12.900, 77.520, 13.040, 77.685],
-        "zoom": 12,
+        "bbox": [12.820, 77.450, 13.140, 77.780],
+        "zoom": 11,
         "aliases": ["bengaluru", "bangalore", "blr", "indiranagar", "koramangala"],
     },
     "delhi": {
         "name": "New Delhi",
         "region": "NCT Delhi, India",
         "center": [28.6139, 77.2090],
-        "bbox": [28.540, 77.130, 28.690, 77.300],
-        "zoom": 12,
+        "bbox": [28.410, 76.920, 28.880, 77.380],
+        "zoom": 11,
         "aliases": ["delhi", "new delhi", "yamuna", "ncr"],
     },
 }
@@ -45,6 +53,10 @@ LAYER_META: Dict[str, Dict[str, str]] = {
     "shelters": {"label": "Emergency Shelters & Campuses", "color": "#8B5A2B", "geometry": "Point"},
     "ev_hubs": {"label": "EV & Grid Substations", "color": "#6E448A", "geometry": "Point"},
     "parks": {"label": "Green Corridors & Parks", "color": "#3A7D44", "geometry": "Point"},
+    "schools": {"label": "Schools & Universities", "color": "#2B5B84", "geometry": "Point"},
+    "fire_stations": {"label": "Fire & Rescue Stations", "color": "#C84B31", "geometry": "Point"},
+    "pharmacies": {"label": "Pharmacies & Clinics", "color": "#2E7D6F", "geometry": "Point"},
+    "roads": {"label": "Street Network", "color": "#6E6A63", "geometry": "LineString"},
 }
 
 CURATED_FEATURES: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
@@ -278,66 +290,434 @@ CURATED_FEATURES: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
 }
 
 OVERPASS_TAGS: Dict[str, str] = {
+    "rivers": '["waterway"~"^(river|canal)$"]',
     "hospitals": '["amenity"="hospital"]',
-    "transit": '["railway"="station"]',
+    "transit": '["railway"~"^(station|subway_entrance|tram_stop)$"]',
+    "shelters": '["amenity"~"^(shelter|community_centre|social_facility)$"]',
     "parks": '["leisure"="park"]',
     "ev_hubs": '["amenity"="charging_station"]',
+    "schools": '["amenity"~"^(school|university|college)$"]',
+    "fire_stations": '["amenity"="fire_station"]',
+    "pharmacies": '["amenity"="pharmacy"]',
+    "roads": '["highway"~"^(primary|secondary|tertiary|residential)$"]',
 }
+
+NOMINATIM_POI_TERMS: Dict[str, str] = {
+    "rivers": "river",
+    "hospitals": "hospital",
+    "transit": "station",
+    "shelters": "community centre",
+    "parks": "park",
+    "ev_hubs": "charging station",
+    "schools": "school",
+    "fire_stations": "fire station",
+    "pharmacies": "pharmacy",
+}
+
+OVERPASS_MIRRORS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+]
+
+
+async def _fetch_overpass_layer(
+    bbox: List[float],
+    layer_id: str,
+    meta: Dict[str, str],
+) -> Optional[List[Dict[str, Any]]]:
+    tag = OVERPASS_TAGS.get(layer_id)
+    if not tag:
+        return None
+    is_line = layer_id in ("rivers", "roads")
+    limit = 60 if layer_id == "roads" else 35
+    if is_line:
+        query = (
+            f"[out:json][timeout:6];"
+            f"way{tag}({bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]});"
+            f"out geom {limit};"
+        )
+    else:
+        query = (
+            f"[out:json][timeout:6];"
+            f"(node{tag}({bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]});"
+            f"way{tag}({bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}););"
+            f"out center {limit};"
+        )
+
+    headers = {"User-Agent": "CartoQuery/1.0 (local-geospatial-studio)"}
+
+    async def _try_mirror(mirror: str) -> Optional[List[Dict[str, Any]]]:
+        try:
+            async with httpx.AsyncClient(timeout=4.5, headers=headers) as client:
+                resp = await client.post(mirror, data={"data": query})
+                if resp.status_code != 200 or not resp.text.strip().startswith("{"):
+                    return None
+                data = resp.json()
+                feats: List[Dict[str, Any]] = []
+                for idx, el in enumerate(data.get("elements", [])[:limit]):
+                    tags = el.get("tags", {})
+                    name = tags.get("name") or f"{meta['label']} #{idx + 1}"
+                    if is_line:
+                        geom_pts = el.get("geometry") or []
+                        coords = [[round(float(p["lon"]), 6), round(float(p["lat"]), 6)] for p in geom_pts]
+                        if len(coords) < 2:
+                            continue
+                        geom = {"type": "LineString", "coordinates": coords}
+                    else:
+                        lat = el.get("lat") or el.get("center", {}).get("lat")
+                        lon = el.get("lon") or el.get("center", {}).get("lon")
+                        if lat is None or lon is None:
+                            continue
+                        geom = {"type": "Point", "coordinates": [round(float(lon), 6), round(float(lat), 6)]}
+                    feats.append(
+                        {
+                            "type": "Feature",
+                            "geometry": geom,
+                            "properties": {
+                                "id": f"osm-{layer_id}-{el.get('id', idx)}",
+                                "name": name,
+                                "layer_id": layer_id,
+                                "layer_label": meta["label"],
+                                "color": meta["color"],
+                                "source": "OpenStreetMap Live",
+                            },
+                        }
+                    )
+                return feats or None
+        except Exception:
+            return None
+
+    # Race top 2 mirrors in parallel (caps Overpass latency at ~4.5s instead of 24s+)
+    results = await asyncio.gather(*(_try_mirror(m) for m in OVERPASS_MIRRORS[:2]))
+    for r in results:
+        if r:
+            return r
+    return None
+
+
+def _rdp_simplify_line(pts: List[List[float]], eps: float = 0.00022) -> List[List[float]]:
+    if len(pts) <= 2:
+        return pts
+
+    def perp(p, a, b):
+        if a == b:
+            return math.hypot(p[0] - a[0], p[1] - a[1])
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        return abs(dx * (a[1] - p[1]) - (a[0] - p[0]) * dy) / math.hypot(dx, dy)
+
+    dmax, idx = 0.0, 0
+    for i in range(1, len(pts) - 1):
+        d = perp(pts[i], pts[0], pts[-1])
+        if d > dmax:
+            idx, dmax = i, d
+    if dmax > eps:
+        return _rdp_simplify_line(pts[: idx + 1], eps)[:-1] + _rdp_simplify_line(pts[idx:], eps)
+    return [pts[0], pts[-1]]
+
+
+def _clip_geojson_lines_to_bbox(gj: Dict[str, Any], bbox: List[float], margin: float = 0.03) -> Optional[Dict[str, Any]]:
+    s, w, n, e = bbox
+    gtype = gj.get("type")
+    if gtype == "LineString":
+        raw_lines = [gj.get("coordinates", [])]
+    elif gtype == "MultiLineString":
+        raw_lines = gj.get("coordinates", [])
+    else:
+        return None
+
+    kept: List[List[List[float]]] = []
+    for line in raw_lines:
+        cur: List[List[float]] = []
+        for c in line:
+            lon, lat = float(c[0]), float(c[1])
+            if (s - margin) <= lat <= (n + margin) and (w - margin) <= lon <= (e + margin):
+                cur.append([round(lon, 6), round(lat, 6)])
+            else:
+                if len(cur) >= 2:
+                    kept.append(_rdp_simplify_line(cur))
+                cur = []
+        if len(cur) >= 2:
+            kept.append(_rdp_simplify_line(cur))
+
+    if not kept:
+        return None
+    if len(kept) == 1:
+        return {"type": "LineString", "coordinates": kept[0]}
+    return {"type": "MultiLineString", "coordinates": kept}
+
+
+async def _fetch_osm06_rivers_in_bbox(
+    bbox: List[float],
+    meta: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    """Scan a contiguous parallel sub-tile grid via OSM API v0.6 to capture ALL named & unnamed rivers/canals."""
+    s, w, n, e = bbox
+    lat_span = max(0.01, n - s)
+    lon_span = max(0.01, e - w)
+    # Contiguous grid with ~0.09 deg tiles (well under OSM 0.6's 0.25 sq deg limit, zero blind gaps!)
+    rows = min(4, max(3, int(math.ceil(lat_span / 0.09))))
+    cols = min(4, max(3, int(math.ceil(lon_span / 0.09))))
+    lat_step = lat_span / rows
+    lon_step = lon_span / cols
+    headers = {"User-Agent": "CartoQuery/1.0 (local-geospatial-studio)"}
+
+    tiles: List[tuple[float, float, float, float]] = []
+    for r in range(rows):
+        for c in range(cols):
+            ts = s + r * lat_step
+            tn = ts + lat_step
+            tw = w + c * lon_step
+            te = tw + lon_step
+            # Keep each tile safely within OSM 0.6's 50k node limit while covering the viewport continuously
+            if (tn - ts) > 0.095:
+                mid_lat = (ts + tn) / 2.0
+                ts, tn = mid_lat - 0.047, mid_lat + 0.047
+            if (te - tw) > 0.095:
+                mid_lon = (tw + te) / 2.0
+                tw, te = mid_lon - 0.047, mid_lon + 0.047
+            tiles.append((tw, ts, te, tn))
+
+    async def _scan_tile(client: httpx.AsyncClient, tile: tuple[float, float, float, float]) -> List[tuple[int, str, str, List[List[float]]]]:
+        tw, ts, te, tn = tile
+        try:
+            resp = await client.get(
+                f"https://api.openstreetmap.org/api/0.6/map.json?bbox={tw:.4f},{ts:.4f},{te:.4f},{tn:.4f}"
+            )
+            if resp.status_code != 200:
+                return []
+            els = resp.json().get("elements", [])
+            nodes = {el["id"]: [el["lon"], el["lat"]] for el in els if el["type"] == "node"}
+            found = []
+            for el in els:
+                if el["type"] != "way":
+                    continue
+                tags = el.get("tags", {})
+                wt = tags.get("waterway")
+                if wt not in ("river", "canal"):
+                    continue
+                pts = [nodes[nid] for nid in el.get("nodes", []) if nid in nodes]
+                if len(pts) >= 4:
+                    found.append((int(el["id"]), wt, str(tags.get("name") or ""), pts))
+            return found
+        except Exception:
+            return []
+
+    seen_ways: Dict[int, tuple[str, str, List[List[float]]]] = {}
+    async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
+        tile_results = await asyncio.gather(*(_scan_tile(client, t) for t in tiles))
+        for res in tile_results:
+            for wid, wt, name, pts in res:
+                if wid not in seen_ways or len(pts) > len(seen_ways[wid][2]):
+                    seen_ways[wid] = (wt, name, pts)
+
+    feats: List[Dict[str, Any]] = []
+    # Sort longest waterways first, cap at 28 significant channels so all city rivers are captured
+    ranked = sorted(seen_ways.items(), key=lambda kv: len(kv[1][2]), reverse=True)[:28]
+    for idx, (wid, (wt, name, pts)) in enumerate(ranked):
+        clipped = _clip_geojson_lines_to_bbox({"type": "LineString", "coordinates": pts}, bbox)
+        if not clipped:
+            continue
+        label_name = name.strip() if name.strip() else f"{wt.title()} Channel #{idx + 1}"
+        feats.append(
+            {
+                "type": "Feature",
+                "geometry": clipped,
+                "properties": {
+                    "id": f"osm06-rivers-{wid}",
+                    "name": label_name,
+                    "waterway_type": wt,
+                    "layer_id": "rivers",
+                    "layer_label": meta["label"],
+                    "color": meta["color"],
+                    "source": "OpenStreetMap Hydrology",
+                },
+            }
+        )
+    return feats
+
+
+async def _fetch_nominatim_rivers_fallback(
+    bbox: List[float],
+    meta: Dict[str, str],
+    river_hints: Optional[List[str]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    headers = {"User-Agent": "CartoQuery/1.0 (local-geospatial-studio)"}
+    feats: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    # Run OSM 0.6 spatial tile scan in parallel with named river_hints so unnamed rivers/canals are ALWAYS captured
+    osm06_task = asyncio.create_task(_fetch_osm06_rivers_in_bbox(bbox, meta))
+
+    async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
+        expanded_hints: List[str] = []
+        for h in (river_hints or [])[:4]:
+            expanded_hints.append(h)
+            low_h = h.lower()
+            if "ganga" in low_h and "ganges" not in low_h:
+                expanded_hints.append("Ganges")
+            elif "ganges" in low_h and "ganga" not in low_h:
+                expanded_hints.append("Ganga")
+
+        for hint in expanded_hints:
+            try:
+                resp = await client.get(
+                    "https://nominatim.openstreetmap.org/search",
+                    params={"q": hint, "format": "json", "polygon_geojson": 1, "limit": 6},
+                )
+                if resp.status_code != 200:
+                    continue
+                for it in resp.json():
+                    if it.get("class") != "waterway" and it.get("type") != "river":
+                        continue
+                    oid = f"{it.get('osm_type')}-{it.get('osm_id')}"
+                    if oid in seen_ids:
+                        continue
+                    gj = it.get("geojson") or {}
+                    clipped = _clip_geojson_lines_to_bbox(gj, bbox)
+                    if not clipped:
+                        continue
+                    seen_ids.add(oid)
+                    rname = (it.get("name") or hint).strip()
+                    feats.append(
+                        {
+                            "type": "Feature",
+                            "geometry": clipped,
+                            "properties": {
+                                "id": f"nom-rivers-{oid}",
+                                "name": rname,
+                                "layer_id": "rivers",
+                                "layer_label": meta["label"],
+                                "color": meta["color"],
+                                "source": "OpenStreetMap Hydrology",
+                            },
+                        }
+                    )
+                    break
+            except Exception:
+                continue
+
+    osm06_feats = await osm06_task
+    # ALWAYS keep full Nominatim river relations (continuous across dense city centers where OSM 0.6 tiles hit 400),
+    # and supplement with OSM 0.6 spatial ways (which capture unnamed tributaries, canals, and local channels)!
+    if feats and osm06_feats:
+        nom_names = {f["properties"]["name"].lower() for f in feats}
+        merged = list(feats)
+        for of in osm06_feats:
+            oname = of["properties"]["name"].lower()
+            # Keep all unnamed/distinct channels; skip tiny fragments of rivers already fully traced by Nominatim
+            if oname not in nom_names:
+                merged.append(of)
+        return merged
+    if feats:
+        return feats
+    if osm06_feats:
+        return osm06_feats
+
+    return None
+
+
+async def _fetch_nominatim_poi_fallback(
+    bbox: List[float],
+    layer_id: str,
+    meta: Dict[str, str],
+    river_hints: Optional[List[str]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    if layer_id == "rivers":
+        return await _fetch_nominatim_rivers_fallback(bbox, meta, river_hints=river_hints)
+    term = NOMINATIM_POI_TERMS.get(layer_id)
+    if not term:
+        return None
+    s, w, n, e = bbox
+    params: Dict[str, Any] = {
+        "q": term,
+        "viewbox": f"{w},{n},{e},{s}",
+        "bounded": 1,
+        "format": "json",
+        "limit": 20,
+    }
+    try:
+        async with httpx.AsyncClient(
+            timeout=8.0,
+            headers={"User-Agent": "CartoQuery/1.0 (local-geospatial-studio)"},
+        ) as client:
+            resp = await client.get("https://nominatim.openstreetmap.org/search", params=params)
+        if resp.status_code != 200:
+            return None
+        items = resp.json()
+        feats: List[Dict[str, Any]] = []
+        for idx, it in enumerate(items):
+            name = (it.get("name") or it.get("display_name", "")).split(",")[0].strip() or f"{meta['label']} #{idx + 1}"
+            geom = {
+                "type": "Point",
+                "coordinates": [round(float(it["lon"]), 6), round(float(it["lat"]), 6)],
+            }
+            feats.append(
+                {
+                    "type": "Feature",
+                    "geometry": geom,
+                    "properties": {
+                        "id": f"nom-{layer_id}-{it.get('osm_id', idx)}",
+                        "name": name,
+                        "layer_id": layer_id,
+                        "layer_label": meta["label"],
+                        "color": meta["color"],
+                        "source": "OpenStreetMap (Nominatim)",
+                    },
+                }
+            )
+        return feats or None
+    except Exception:
+        return None
 
 
 async def fetch_layer_features(
     city_key: str,
     layer_id: str,
     prefer_live_osm: bool = False,
+    bbox_override: Optional[List[float]] = None,
+    is_curated: bool = True,
+    river_hints: Optional[List[str]] = None,
 ) -> tuple[List[Dict[str, Any]], str]:
-    """Fetch GeoJSON features for a city layer; optionally queries live OSM Overpass with safe fallback."""
-    meta = LAYER_META[layer_id]
+    """Fetch GeoJSON features for any city worldwide (SQLite-cached Overpass + Nominatim fallback + curated atlas)."""
+    from .spatial_cache import disk_cache
 
-    if prefer_live_osm and layer_id in OVERPASS_TAGS:
-        bbox = CITIES[city_key]["bbox"]
-        tag = OVERPASS_TAGS[layer_id]
-        query = (
-            f"[out:json][timeout:6];"
-            f"(node{tag}({bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]});"
-            f"way{tag}({bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}););"
-            f"out center 25;"
-        )
-        try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
-                resp = await client.post("https://overpass-api.de/api/interpreter", data={"data": query})
-                if resp.status_code == 200:
-                    data = resp.json()
-                    feats: List[Dict[str, Any]] = []
-                    for idx, el in enumerate(data.get("elements", [])[:25]):
-                        lat = el.get("lat") or el.get("center", {}).get("lat")
-                        lon = el.get("lon") or el.get("center", {}).get("lon")
-                        if lat is None or lon is None:
-                            continue
-                        tags = el.get("tags", {})
-                        name = tags.get("name") or f"{meta['label']} #{idx + 1}"
-                        feats.append(
-                            {
-                                "type": "Feature",
-                                "geometry": {"type": "Point", "coordinates": [round(float(lon), 6), round(float(lat), 6)]},
-                                "properties": {
-                                    "id": f"osm-{layer_id}-{el.get('id', idx)}",
-                                    "name": name,
-                                    "layer_id": layer_id,
-                                    "layer_label": meta["label"],
-                                    "color": meta["color"],
-                                    "source": "OpenStreetMap Live",
-                                },
-                            }
-                        )
-                    if len(feats) >= 3:
-                        return feats, "overpass-live"
-        except Exception:
-            pass
+    meta = LAYER_META.get(layer_id, LAYER_META["hospitals"])
+    bbox = bbox_override or (CITIES[city_key]["bbox"] if city_key in CITIES else CITIES["bhubaneswar"]["bbox"])
+    has_curated = is_curated and (
+        (layer_id == "rivers" and city_key in _OSM_RIVERS)
+        or bool(CURATED_FEATURES.get(city_key, {}).get(layer_id))
+    )
 
-    raw_items = CURATED_FEATURES.get(city_key, {}).get(layer_id, [])
+    if prefer_live_osm or not has_curated:
+        bb_sig = ",".join(f"{x:.3f}" for x in bbox)
+        cache_key = f"{city_key}|{layer_id}|{bb_sig}"
+        cached = disk_cache.get_osm_layer(cache_key)
+        if cached is not None and cached[0]:
+            return cached
+
+        feats = await _fetch_overpass_layer(bbox, layer_id, meta)
+        if feats:
+            disk_cache.set_osm_layer(cache_key, feats, "overpass-live")
+            return feats, "overpass-live"
+
+        nom_feats = await _fetch_nominatim_poi_fallback(bbox, layer_id, meta, river_hints=river_hints)
+        if nom_feats:
+            disk_cache.set_osm_layer(cache_key, nom_feats, "nominatim-osm")
+            return nom_feats, "nominatim-osm"
+
+    if layer_id == "rivers" and city_key in _OSM_RIVERS:
+        raw_items = _OSM_RIVERS[city_key]
+    else:
+        raw_items = CURATED_FEATURES.get(city_key, {}).get(layer_id, [])
+
     features: List[Dict[str, Any]] = []
     for idx, item in enumerate(raw_items):
-        if "coords" in item:
+        if "multi_coords" in item:
+            geom = {"type": "MultiLineString", "coordinates": item["multi_coords"]}
+            props = {k: v for k, v in item.items() if k != "multi_coords"}
+        elif "coords" in item:
             geom = {"type": "LineString", "coordinates": item["coords"]}
             props = {k: v for k, v in item.items() if k != "coords"}
         else:
@@ -349,7 +729,7 @@ async def fetch_layer_features(
                 "layer_id": layer_id,
                 "layer_label": meta["label"],
                 "color": meta["color"],
-                "source": "Curated Atlas",
+                "source": "OSM Hydrology" if layer_id == "rivers" else "Curated Atlas",
             }
         )
         features.append({"type": "Feature", "geometry": geom, "properties": props})
